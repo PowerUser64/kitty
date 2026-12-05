@@ -416,6 +416,10 @@ Detailed list of changes
   display. The tip acts as the left mouse button and the barrel buttons as the
   middle and right buttons (:iss:`8470`)
 
+- Wayland: A pen wins over a finger on a touchscreen. While a pen is near an OS
+  window, a finger on that OS window only scrolls, and does not click or
+  select, so that a selection made with the pen can be scrolled with a finger
+
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

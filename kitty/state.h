@@ -691,6 +691,7 @@ typedef struct OSWindow {
     double mouse_x, mouse_y;
     double mouse_left_press_x, mouse_left_press_y;
     bool mouse_button_pressed[32];
+    unsigned pens_in_proximity;
     bool has_too_few_tabs;
     PyObject *window_title;
     bool disallow_title_changes, title_is_overriden;

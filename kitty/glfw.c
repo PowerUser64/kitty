@@ -830,6 +830,11 @@ scroll_callback(GLFWwindow *w, const GLFWScrollEvent *ev) {
 // the tab bar or a scrollbar, a finger always drags the left button.
 // While a finger is in use, the mouse is ignored, and a finger that lands while a
 // mouse button is held is ignored, so the two do not fight over the left button.
+// A pen wins over a finger: while a pen is near an OS window, a finger on it only
+// scrolls, at the mouse position, which is the pen's, and the mouse is not
+// ignored, so that a selection made with the pen can be scrolled with a finger. A
+// pen that comes near during a gesture ends a selection by the finger and leaves
+// it only scrolling.
 #define TOUCH_TAP_SLOP 8.0
 #define TOUCH_SELECT_HOLD ms_to_monotonic_t(400ll)
 
@@ -841,6 +846,8 @@ static struct {
     int32_t point_id;
     double start_x, start_y, last_x, last_y;
     monotonic_t down_at;
+    // The finger only scrolls, and leaves the mouse to a pen
+    bool scroll_only;
 } touch_gesture = {0};
 
 // The mouse buttons whose press was ignored because a finger was in use, so that
@@ -875,7 +882,7 @@ touch_gesture_is_active(void) {
 static bool
 touch_blocks_pointer_events(void) {
     touch_gesture_drop_if_window_closed();
-    return touch_gesture_is_active();
+    return touch_gesture_is_active() && !touch_gesture.scroll_only;
 }
 
 // Returns true if the mouse button event must be ignored, as a finger is in use
@@ -1001,10 +1008,14 @@ touch_gesture_cancel(int mods) {
 static void
 touch_gesture_moved(GLFWwindow *w, const GLFWTouchPoint *p, int mods, monotonic_t timestamp) {
     switch (touch_gesture.state) {
-        case TOUCH_PENDING:
+        case TOUCH_PENDING: {
             if (fabs(p->x - touch_gesture.start_x) <= TOUCH_TAP_SLOP && fabs(p->y - touch_gesture.start_y) <= TOUCH_TAP_SLOP) return;
-            touch_move_mouse(touch_gesture.start_x, touch_gesture.start_y, mods);
-            if (timestamp - touch_gesture.down_at >= TOUCH_SELECT_HOLD || !touch_lands_on_window_text()) {
+            bool drag = false;
+            if (!touch_gesture.scroll_only) {
+                touch_move_mouse(touch_gesture.start_x, touch_gesture.start_y, mods);
+                drag = timestamp - touch_gesture.down_at >= TOUCH_SELECT_HOLD || !touch_lands_on_window_text();
+            }
+            if (drag) {
                 touch_gesture.state = TOUCH_SELECTING;
                 touch_press_left_button(GLFW_PRESS, mods);
                 touch_move_mouse(p->x, p->y, mods);
@@ -1014,7 +1025,7 @@ touch_gesture_moved(GLFWwindow *w, const GLFWTouchPoint *p, int mods, monotonic_
                 // are reported at it to programs that track the mouse
                 touch_scroll(w, p->x - touch_gesture.start_x, p->y - touch_gesture.start_y, false, mods, timestamp);
             }
-            break;
+        } break;
         case TOUCH_SELECTING: touch_move_mouse(p->x, p->y, mods); break;
         case TOUCH_SCROLLING: touch_scroll(w, p->x - touch_gesture.last_x, p->y - touch_gesture.last_y, false, mods, timestamp); break;
         case TOUCH_IDLE:
@@ -1028,6 +1039,7 @@ static void
 touch_gesture_released(GLFWwindow *w, int mods, monotonic_t timestamp) {
     switch (touch_gesture.state) {
         case TOUCH_PENDING:
+            if (touch_gesture.scroll_only) break;
             touch_move_mouse(touch_gesture.start_x, touch_gesture.start_y, mods);
             touch_press_left_button(GLFW_PRESS, mods);
             touch_press_left_button(GLFW_RELEASE, mods);
@@ -1071,6 +1083,13 @@ touch_callback(GLFWwindow *w, const GLFWTouchEvent *ev) {
     }
     if (ev->type == GLFW_TOUCH_BEGIN) {
         touch_gesture_cancel(mods);
+        // Ending the previous gesture can run Python code that re-allocates the
+        // array of OS windows
+        osw = os_window_for_glfw_window(w);
+        if (!osw) {
+            global_state.callback_os_window = NULL;
+            return;
+        }
         touch_gesture.os_window_id = osw->id;
         if (ev->num_points == 1) {
             const GLFWTouchPoint *p = ev->points;
@@ -1079,7 +1098,8 @@ touch_callback(GLFWwindow *w, const GLFWTouchEvent *ev) {
             touch_gesture.start_x = touch_gesture.last_x = p->x;
             touch_gesture.start_y = touch_gesture.last_y = p->y;
             touch_gesture.down_at = ev->timestamp;
-            if (any_mouse_button_is_pressed()) touch_gesture.state = TOUCH_IGNORED;
+            if (osw->pens_in_proximity) touch_gesture.scroll_only = true;
+            else if (any_mouse_button_is_pressed()) touch_gesture.state = TOUCH_IGNORED;
         } else touch_gesture.state = TOUCH_IGNORED; // several fingers at once are not handled
     }
     for (size_t i = 0; i < ev->num_points && touch_gesture.state != TOUCH_IDLE; i++) {
@@ -1100,6 +1120,26 @@ touch_callback(GLFWwindow *w, const GLFWTouchEvent *ev) {
     // The sequence is over once every finger has lifted
     if (ev->type == GLFW_TOUCH_END) touch_gesture_reset();
     request_tick_callback();
+    global_state.callback_os_window = NULL;
+}
+
+// A pen has come near the OS window, and takes the mouse over from a finger on
+// it, which can then only scroll
+static void
+touch_yield_to_pen(id_type os_window_id, int mods) {
+    touch_gesture_drop_if_window_closed();
+    if (touch_gesture.os_window_id != os_window_id) return;
+    switch (touch_gesture.state) {
+        case TOUCH_SELECTING:
+            touch_press_left_button(GLFW_RELEASE, mods);
+            touch_gesture.state = TOUCH_SCROLLING;
+            touch_gesture.scroll_only = true;
+            break;
+        case TOUCH_PENDING:
+        case TOUCH_SCROLLING: touch_gesture.scroll_only = true; break;
+        case TOUCH_IDLE:
+        case TOUCH_IGNORED: break;
+    }
     global_state.callback_os_window = NULL;
 }
 // }}}
@@ -1156,10 +1196,14 @@ pen_callback(GLFWwindow *w, const GLFWPenEvent *ev) {
             format_mods(ev->keyboard_modifiers));
     }
     switch (ev->type) {
-        case GLFW_PEN_ENTER:
+        case GLFW_PEN_ENTER: {
+            OSWindow *osw = os_window_for_glfw_window(w);
+            if (!osw) break;
+            osw->pens_in_proximity++;
+            touch_yield_to_pen(osw->id, ev->keyboard_modifiers);
             mouse_entered_os_window(w, true, ev->x, ev->y);
             cursor_pos_callback(w, ev->x, ev->y, ev->timestamp);
-            break;
+        } break;
         case GLFW_PEN_MOTION: cursor_pos_callback(w, ev->x, ev->y, ev->timestamp); break;
         case GLFW_PEN_PRESS:
         case GLFW_PEN_RELEASE: {
@@ -1169,9 +1213,11 @@ pen_callback(GLFWwindow *w, const GLFWPenEvent *ev) {
         // glfw reports anything still held as released before the pen leaves
         // When the pointer follows the pen, as on Hyprland, it is over a kitty
         // OS window and its own enter and leave events are what count
-        case GLFW_PEN_LEAVE:
+        case GLFW_PEN_LEAVE: {
+            OSWindow *osw = os_window_for_glfw_window(w);
+            if (osw && osw->pens_in_proximity) osw->pens_in_proximity--;
             if (!pointer_is_over_an_os_window()) mouse_entered_os_window(w, false, ev->x, ev->y);
-            break;
+        } break;
     }
 }
 // }}}
