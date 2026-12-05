@@ -332,6 +332,13 @@ _glfwInputTouch(_GLFWwindow *window, const GLFWTouchEvent *ev) {
     if (window->callbacks.touch) window->callbacks.touch((GLFWwindow *)window, ev);
 }
 
+// Notifies shared code of a pen event
+//
+void
+_glfwInputPen(_GLFWwindow *window, const GLFWPenEvent *ev) {
+    if (window->callbacks.pen) window->callbacks.pen((GLFWwindow *)window, ev);
+}
+
 // Notifies shared code of a mouse button click event
 //
 void
@@ -1133,6 +1140,16 @@ glfwSetTouchCallback(GLFWwindow *handle, GLFWtouchfun cbfun) {
 
     _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
     _GLFW_SWAP_POINTERS(window->callbacks.touch, cbfun);
+    return cbfun;
+}
+
+GLFWAPI GLFWpenfun
+glfwSetPenCallback(GLFWwindow *handle, GLFWpenfun cbfun) {
+    _GLFWwindow *window = (_GLFWwindow *)handle;
+    assert(window != NULL);
+
+    _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
+    _GLFW_SWAP_POINTERS(window->callbacks.pen, cbfun);
     return cbfun;
 }
 

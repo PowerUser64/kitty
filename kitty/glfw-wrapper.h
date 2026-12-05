@@ -398,6 +398,57 @@ typedef struct GLFWTouchEvent {
     const GLFWTouchPoint *points;
 } GLFWTouchEvent;
 
+// Pen events are reported for the tools of a graphics tablet or a pen display,
+// such as a stylus, which have a position in the window both while they touch
+// the surface and while they hover close to it. The system does not also deliver
+// button events emulated from the pen, but it may move the pointer to follow a
+// hovering pen, delivering pointer motion as well.
+typedef enum GLFWPenEventType {
+    // The pen came close enough to the window to be tracked
+    GLFW_PEN_ENTER = 1,
+    // The pen moved while hovering or touching
+    GLFW_PEN_MOTION = 2,
+    // The tip touched the surface or a button on the pen was pressed
+    GLFW_PEN_PRESS = 3,
+    // The tip was lifted or a button on the pen was released
+    GLFW_PEN_RELEASE = 4,
+    // The pen left the window or moved too far away to be tracked. Every tip or
+    // button still held is reported released first.
+    GLFW_PEN_LEAVE = 5,
+} GLFWPenEventType;
+
+typedef enum GLFWPenButton {
+    GLFW_PEN_BUTTON_TIP = 0,
+    // The buttons on the barrel of the pen, BTN_STYLUS, BTN_STYLUS2 and
+    // BTN_STYLUS3 in Linux terms
+    GLFW_PEN_BUTTON_BARREL_1 = 1,
+    GLFW_PEN_BUTTON_BARREL_2 = 2,
+    GLFW_PEN_BUTTON_BARREL_3 = 3,
+} GLFWPenButton;
+
+typedef enum GLFWPenTool {
+    GLFW_PEN_TOOL_PEN = 0,
+    GLFW_PEN_TOOL_ERASER = 1,
+    // A brush, pencil, airbrush, puck or other tool
+    GLFW_PEN_TOOL_OTHER = 2,
+} GLFWPenTool;
+
+typedef struct GLFWPenEvent {
+    GLFWPenEventType type;
+    // The button pressed or released, for GLFW_PEN_PRESS and GLFW_PEN_RELEASE
+    GLFWPenButton button;
+    GLFWPenTool tool;
+    // In window content coordinates, the same as the cursor position
+    double x, y;
+    // How hard the tip is pressed, from 0 to 1. Zero if the pen does not report it
+    double pressure;
+    // The buttons held after this event, a bit (1 << GLFWPenButton) for each
+    unsigned buttons;
+    int keyboard_modifiers;
+    // When the system generated the event, on the same clock as monotonic()
+    monotonic_t timestamp;
+} GLFWPenEvent;
+
 /*! @defgroup joysticks Joysticks
  *  @brief Joystick IDs.
  *
@@ -1456,6 +1507,24 @@ typedef void (*GLFWscrollfun)(GLFWwindow *, const GLFWScrollEvent *);
  */
 typedef void (*GLFWtouchfun)(GLFWwindow *, const GLFWTouchEvent *);
 
+/*! @brief The function pointer type for pen callbacks.
+ *
+ *  This is the function pointer type for pen callbacks.  A pen callback
+ *  function has the following signature:
+ *  @code
+ *  void function_name(GLFWwindow* window, const GLFWPenEvent* event)
+ *  @endcode
+ *
+ *  @param[in] window The window that received the event.
+ *  @param[in] event The pen event. A pen opens with @ref GLFW_PEN_ENTER and
+ *  closes with @ref GLFW_PEN_LEAVE.
+ *
+ *  @sa @ref glfwSetPenCallback
+ *
+ *  @ingroup input
+ */
+typedef void (*GLFWpenfun)(GLFWwindow *, const GLFWPenEvent *);
+
 /*! @brief The function pointer type for key callbacks.
  *
  *  This is the function pointer type for key callbacks.  A keyboard
@@ -2287,6 +2356,10 @@ GFW_EXTERN glfwSetScrollCallback_func glfwSetScrollCallback_impl;
 typedef GLFWtouchfun (*glfwSetTouchCallback_func)(GLFWwindow*, GLFWtouchfun);
 GFW_EXTERN glfwSetTouchCallback_func glfwSetTouchCallback_impl;
 #define glfwSetTouchCallback glfwSetTouchCallback_impl
+
+typedef GLFWpenfun (*glfwSetPenCallback_func)(GLFWwindow*, GLFWpenfun);
+GFW_EXTERN glfwSetPenCallback_func glfwSetPenCallback_impl;
+#define glfwSetPenCallback glfwSetPenCallback_impl
 
 typedef GLFWliveresizefun (*glfwSetLiveResizeCallback_func)(GLFWwindow*, GLFWliveresizefun);
 GFW_EXTERN glfwSetLiveResizeCallback_func glfwSetLiveResizeCallback_impl;

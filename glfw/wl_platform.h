@@ -59,6 +59,7 @@ typedef VkBool32(APIENTRY *PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)
 #include "wayland-primary-selection-unstable-v1-client-protocol.h"
 #include "wayland-xdg-activation-v1-client-protocol.h"
 #include "wayland-cursor-shape-v1-client-protocol.h"
+#include "wayland-tablet-unstable-v2-client-protocol.h"
 #include "wayland-fractional-scale-v1-client-protocol.h"
 #include "wayland-viewporter-client-protocol.h"
 #include "wayland-kwin-blur-v1-client-protocol.h"
@@ -330,6 +331,41 @@ typedef struct _GLFWWaylandDataOffer {
     size_t dd_capacity, dd_count;
 } _GLFWWaylandDataOffer;
 
+// A tool of a graphics tablet, such as a stylus. Changes collect in pending and
+// are reported at the frame event of the tool.
+typedef struct _GLFWWaylandPen {
+    struct zwp_tablet_tool_v2 *tool;
+    struct wp_cursor_shape_device_v1 *cursor_shape_device;
+    GLFWPenTool type;
+    // The window the pen is over, zero when it is not over the content of one
+    GLFWid window_id;
+    // The serial of the proximity_in event, needed to set the cursor of the pen
+    uint32_t proximity_serial;
+    // The serial of the tip going down, needed to start drag and drop
+    uint32_t tip_serial;
+    double x, y, pressure;
+    // Whether the position of the pen over the window is known yet, and whether
+    // the application was told the pen entered the window
+    bool has_position, entered;
+    // The GLFWPenButton bits the application was told are held
+    unsigned buttons;
+    // How many events of the pen are being reported, during which it must not
+    // be freed and its frames are not processed
+    unsigned dispatching;
+    bool removed, frame_pending;
+    uint32_t frame_time;
+    struct {
+        bool proximity_in, proximity_out, motion;
+        GLFWid window_id;
+        uint32_t proximity_serial, tip_serial;
+        double x, y, pressure;
+        bool has_pressure;
+        // GLFWPenButton bits pressed and released since the last frame, and
+        // the bits whose last event was a press
+        unsigned pressed, released, down;
+    } pending;
+} _GLFWWaylandPen;
+
 typedef struct _GLFWWaylandTouchPoint {
     int32_t id;
     GLFWid window_id;
@@ -368,6 +404,16 @@ typedef struct _GLFWlibraryWayland {
         int button; // a GLFWTitlebarButton
         double x, y;
     } decoration_touch;
+    struct zwp_tablet_manager_v2 *tablet_manager;
+    struct zwp_tablet_seat_v2 *tablet_seat;
+    struct {
+        struct zwp_tablet_v2 *items[16];
+        size_t count;
+    } tablets;
+    struct {
+        _GLFWWaylandPen *items[16];
+        size_t count;
+    } pens;
     struct wl_data_device_manager *dataDeviceManager;
     struct wl_data_device *dataDevice;
     struct xdg_wm_base *wmBase;
@@ -564,6 +610,8 @@ void _glfwWaylandKeyboardFocusChanged(id_type window_id);
 void _glfwWaylandDropKeyboardFocus(_GLFWwindow *window);
 void _glfwSetupWaylandDataDevice(void);
 void _glfwSetupWaylandPrimarySelectionDevice(void);
+void _glfwWaylandUpdatePenCursors(_GLFWwindow *window);
+bool _glfwWaylandPenTipIsDown(uint32_t *serial);
 double _glfwWaylandWindowScale(_GLFWwindow *);
 int _glfwWaylandIntegerWindowScale(_GLFWwindow *);
 void animateCursorImage(id_type timer_id, void *data);

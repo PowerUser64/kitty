@@ -601,6 +601,427 @@ static const struct wl_touch_listener touchListener = {
     .orientation = touchHandleOrientation,
 };
 
+// Pens {{{
+// The tools of graphics tablets, such as a stylus, from the tablet protocol. The
+// events of a tool collect in its pending state and are reported at its frame
+// event. A pen is reported entering a window only once its position there is
+// known, as a compositor need not send a motion with proximity_in. Reporting
+// can run application code that dispatches Wayland events, so a pen is never
+// freed and a frame never processed while one of its events is being reported.
+
+#define pens (_glfw.wl.pens)
+
+static GLFWPenButton
+pen_button_for_linux_button(uint32_t button, bool *ok) {
+    *ok = true;
+    switch (button) {
+        case BTN_STYLUS: return GLFW_PEN_BUTTON_BARREL_1;
+        case BTN_STYLUS2: return GLFW_PEN_BUTTON_BARREL_2;
+#ifdef BTN_STYLUS3
+        case BTN_STYLUS3: return GLFW_PEN_BUTTON_BARREL_3;
+#endif
+    }
+    *ok = false;
+    return GLFW_PEN_BUTTON_TIP;
+}
+
+static void
+pen_send(_GLFWWaylandPen *pen, GLFWPenEventType type, GLFWPenButton button, monotonic_t timestamp) {
+    _GLFWwindow *window = _glfwWindowForId(pen->window_id);
+    if (!window) return;
+    GLFWPenEvent ev = {
+        .type = type,
+        .button = button,
+        .tool = pen->type,
+        .x = pen->x,
+        .y = pen->y,
+        .pressure = pen->pressure,
+        .buttons = pen->buttons,
+        .keyboard_modifiers = _glfw.wl.xkb.states.modifiers,
+        .timestamp = timestamp,
+    };
+    pen->dispatching++;
+    _glfwInputPen(window, &ev);
+    pen->dispatching--;
+}
+
+// Reports every tip or button still held as released, then the pen as gone
+static void
+pen_leave(_GLFWWaylandPen *pen, monotonic_t timestamp) {
+    if (pen->entered) {
+        for (unsigned b = GLFW_PEN_BUTTON_TIP; b <= GLFW_PEN_BUTTON_BARREL_3; b++) {
+            if (!(pen->buttons & (1u << b))) continue;
+            pen->buttons &= ~(1u << b);
+            pen_send(pen, GLFW_PEN_RELEASE, (GLFWPenButton)b, timestamp);
+        }
+        pen_send(pen, GLFW_PEN_LEAVE, GLFW_PEN_BUTTON_TIP, timestamp);
+    }
+    pen->buttons = 0;
+    pen->entered = false;
+    pen->has_position = false;
+    pen->window_id = 0;
+    pen->proximity_serial = 0;
+    pen->pressure = 0;
+}
+
+// Makes the cursor of the pen that of the window it is over
+static void
+pen_update_cursor(_GLFWWaylandPen *pen) {
+    _GLFWwindow *window = _glfwWindowForId(pen->window_id);
+    // Without cursor shapes there is no way to show the cursor again once hidden
+    if (!window || !pen->proximity_serial || !pen->cursor_shape_device) return;
+    if (window->cursorMode != GLFW_CURSOR_NORMAL) {
+        zwp_tablet_tool_v2_set_cursor(pen->tool, pen->proximity_serial, NULL, 0, 0);
+        return;
+    }
+    wayland_cursor_shape s = glfw_cursor_shape_to_wayland_cursor_shape(window->cursor ? window->cursor->wl.shape : GLFW_DEFAULT_CURSOR);
+    if (s.which > -1) wp_cursor_shape_device_v1_set_shape(pen->cursor_shape_device, pen->proximity_serial, (uint32_t)s.which);
+}
+
+void
+_glfwWaylandUpdatePenCursors(_GLFWwindow *window) {
+    for (size_t i = 0; i < pens.count; i++) {
+        if (pens.items[i]->window_id == window->id) pen_update_cursor(pens.items[i]);
+    }
+}
+
+// Whether a pen tip is down, which, like a held pointer button, is an implicit
+// grab that drag and drop can be started from. serial is set to that of the
+// tip going down.
+bool
+_glfwWaylandPenTipIsDown(uint32_t *serial) {
+    for (size_t i = 0; i < pens.count; i++) {
+        if (pens.items[i]->buttons & (1u << GLFW_PEN_BUTTON_TIP)) {
+            if (serial) *serial = pens.items[i]->tip_serial;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+penHandleType(void *data, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t tool_type) {
+    _GLFWWaylandPen *pen = data;
+    switch (tool_type) {
+        case ZWP_TABLET_TOOL_V2_TYPE_PEN: pen->type = GLFW_PEN_TOOL_PEN; break;
+        case ZWP_TABLET_TOOL_V2_TYPE_ERASER: pen->type = GLFW_PEN_TOOL_ERASER; break;
+        default: pen->type = GLFW_PEN_TOOL_OTHER; break;
+    }
+}
+
+static void
+penHandleHardwareSerial(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t hi UNUSED, uint32_t lo UNUSED) {}
+
+static void
+penHandleHardwareIdWacom(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t hi UNUSED, uint32_t lo UNUSED) {}
+
+static void
+penHandleCapability(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t capability UNUSED) {}
+
+static void
+penHandleDone(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED) {}
+
+static void
+pen_destroy(_GLFWWaylandPen *pen) {
+    for (size_t i = 0; i < pens.count; i++) {
+        if (pens.items[i] != pen) continue;
+        remove_i_from_array(pens.items, i, pens.count);
+        break;
+    }
+    if (pen->cursor_shape_device) wp_cursor_shape_device_v1_destroy(pen->cursor_shape_device);
+    zwp_tablet_tool_v2_destroy(pen->tool);
+    free(pen);
+}
+
+static void
+penHandleRemoved(void *data, struct zwp_tablet_tool_v2 *tool UNUSED) {
+    _GLFWWaylandPen *pen = data;
+    pen->removed = true;
+    // Finished off by the frame being processed
+    if (pen->dispatching) return;
+    pen_leave(pen, monotonic());
+    if (!pen->dispatching) pen_destroy(pen);
+}
+
+static void
+penHandleProximityIn(void *data, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t serial, struct zwp_tablet_v2 *tablet UNUSED, struct wl_surface *surface) {
+    _GLFWWaylandPen *pen = data;
+    _GLFWwindow *window = get_window_from_surface(surface);
+    // Anything held is released when the pen leaves where it was, so events
+    // from before it moved onto this surface are dropped
+    memset(&pen->pending, 0, sizeof(pen->pending));
+    pen->pending.proximity_in = true;
+    pen->pending.proximity_serial = serial;
+    // A pen over client-side decorations is not reported
+    pen->pending.window_id = window && surface == window->wl.surface ? window->id : 0;
+}
+
+static void
+penHandleProximityOut(void *data, struct zwp_tablet_tool_v2 *tool UNUSED) {
+    _GLFWWaylandPen *pen = data;
+    pen->pending.proximity_out = true;
+}
+
+static void
+pen_record_serial(uint32_t serial) {
+    _glfw.wl.serial = serial;
+    _glfw.wl.input_serial = serial;
+    // Requests such as setting the primary selection need the serial of the
+    // latest input event, which can come from a pen as well as the pointer
+    _glfw.wl.pointer_serial = serial;
+}
+
+static void
+penHandleDown(void *data, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t serial) {
+    _GLFWWaylandPen *pen = data;
+    pen_record_serial(serial);
+    pen->pending.tip_serial = serial;
+    pen->pending.pressed |= 1u << GLFW_PEN_BUTTON_TIP;
+    pen->pending.down |= 1u << GLFW_PEN_BUTTON_TIP;
+    glfw_cancel_momentum_scroll();
+}
+
+static void
+penHandleUp(void *data, struct zwp_tablet_tool_v2 *tool UNUSED) {
+    _GLFWWaylandPen *pen = data;
+    pen->pending.released |= 1u << GLFW_PEN_BUTTON_TIP;
+    pen->pending.down &= ~(1u << GLFW_PEN_BUTTON_TIP);
+}
+
+static void
+penHandleMotion(void *data, struct zwp_tablet_tool_v2 *tool UNUSED, wl_fixed_t sx, wl_fixed_t sy) {
+    _GLFWWaylandPen *pen = data;
+    pen->pending.motion = true;
+    pen->pending.x = wl_fixed_to_double(sx);
+    pen->pending.y = wl_fixed_to_double(sy);
+}
+
+static void
+penHandlePressure(void *data, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t pressure) {
+    _GLFWWaylandPen *pen = data;
+    pen->pending.has_pressure = true;
+    pen->pending.pressure = pressure / 65535.0;
+}
+
+static void
+penHandleDistance(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t distance UNUSED) {}
+
+static void
+penHandleTilt(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, wl_fixed_t tx UNUSED, wl_fixed_t ty UNUSED) {}
+
+static void
+penHandleRotation(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, wl_fixed_t degrees UNUSED) {}
+
+static void
+penHandleSlider(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, int32_t position UNUSED) {}
+
+static void
+penHandleWheel(void *data UNUSED, struct zwp_tablet_tool_v2 *tool UNUSED, wl_fixed_t degrees UNUSED, int32_t clicks UNUSED) {}
+
+static void
+penHandleButton(void *data, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t serial, uint32_t button, uint32_t state) {
+    _GLFWWaylandPen *pen = data;
+    bool ok;
+    const GLFWPenButton b = pen_button_for_linux_button(button, &ok);
+    if (!ok) return;
+    pen_record_serial(serial);
+    if (state == ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED) {
+        pen->pending.pressed |= 1u << b;
+        pen->pending.down |= 1u << b;
+        glfw_cancel_momentum_scroll();
+    } else {
+        pen->pending.released |= 1u << b;
+        pen->pending.down &= ~(1u << b);
+    }
+}
+
+static void
+pen_process_frame(_GLFWWaylandPen *pen, monotonic_t timestamp) {
+    const __typeof__(pen->pending) p = pen->pending;
+    memset(&pen->pending, 0, sizeof(pen->pending));
+    if (p.proximity_in) {
+        // The pen moved straight onto another surface
+        pen_leave(pen, timestamp);
+        pen->window_id = p.window_id;
+        pen->proximity_serial = p.proximity_serial;
+        pen_update_cursor(pen);
+    }
+    if (p.motion) {
+        pen->x = p.x;
+        pen->y = p.y;
+        pen->has_position = true;
+    }
+    if (p.has_pressure) pen->pressure = p.pressure;
+    if (!pen->entered) {
+        if (!pen->window_id || !pen->has_position) {
+            // Presses wait for the position of the pen to be known, unless the
+            // pen has since left or moved onto another surface
+            if (p.proximity_out) pen_leave(pen, timestamp);
+            else if (!pen->pending.proximity_in) {
+                const unsigned changed_later = pen->pending.pressed | pen->pending.released;
+                pen->pending.pressed |= p.pressed;
+                pen->pending.released |= p.released;
+                pen->pending.down = (pen->pending.down & changed_later) | (p.down & ~changed_later);
+                if ((p.pressed & (1u << GLFW_PEN_BUTTON_TIP)) && !(changed_later & (1u << GLFW_PEN_BUTTON_TIP))) pen->pending.tip_serial = p.tip_serial;
+            }
+            return;
+        }
+        pen->entered = true;
+        pen_send(pen, GLFW_PEN_ENTER, GLFW_PEN_BUTTON_TIP, timestamp);
+    } else if (p.motion) pen_send(pen, GLFW_PEN_MOTION, GLFW_PEN_BUTTON_TIP, timestamp);
+    // Releases of what was held come first, then presses, then releases of
+    // what ended up up after being pressed in this frame, such as a quick tap
+    for (unsigned b = GLFW_PEN_BUTTON_TIP; b <= GLFW_PEN_BUTTON_BARREL_3; b++) {
+        const unsigned bit = 1u << b;
+        if (!(p.released & bit) || !(pen->buttons & bit)) continue;
+        pen->buttons &= ~bit;
+        if (b == GLFW_PEN_BUTTON_TIP) pen->pressure = 0;
+        pen_send(pen, GLFW_PEN_RELEASE, (GLFWPenButton)b, timestamp);
+    }
+    for (unsigned b = GLFW_PEN_BUTTON_TIP; b <= GLFW_PEN_BUTTON_BARREL_3; b++) {
+        const unsigned bit = 1u << b;
+        if (!(p.pressed & bit) || (pen->buttons & bit)) continue;
+        pen->buttons |= bit;
+        if (b == GLFW_PEN_BUTTON_TIP) pen->tip_serial = p.tip_serial;
+        pen_send(pen, GLFW_PEN_PRESS, (GLFWPenButton)b, timestamp);
+    }
+    for (unsigned b = GLFW_PEN_BUTTON_TIP; b <= GLFW_PEN_BUTTON_BARREL_3; b++) {
+        const unsigned bit = 1u << b;
+        if (!(p.released & bit) || (p.down & bit) || !(pen->buttons & bit)) continue;
+        pen->buttons &= ~bit;
+        if (b == GLFW_PEN_BUTTON_TIP) pen->pressure = 0;
+        pen_send(pen, GLFW_PEN_RELEASE, (GLFWPenButton)b, timestamp);
+    }
+    if (p.proximity_out) pen_leave(pen, timestamp);
+}
+
+static void
+penHandleFrame(void *data, struct zwp_tablet_tool_v2 *tool UNUSED, uint32_t time) {
+    _GLFWWaylandPen *pen = data;
+    pen->frame_time = time;
+    if (pen->dispatching) {
+        // A frame dispatched while an earlier one is being reported is handled
+        // after it, so that events stay in order
+        pen->frame_pending = true;
+        return;
+    }
+    do {
+        pen->frame_pending = false;
+        pen_process_frame(pen, event_time_ms_to_monotonic(pen->frame_time));
+    } while (pen->frame_pending && !pen->removed);
+    if (pen->removed) {
+        pen_leave(pen, monotonic());
+        if (!pen->dispatching) pen_destroy(pen);
+    }
+}
+
+static const struct zwp_tablet_tool_v2_listener penListener = {
+    .type = penHandleType,
+    .hardware_serial = penHandleHardwareSerial,
+    .hardware_id_wacom = penHandleHardwareIdWacom,
+    .capability = penHandleCapability,
+    .done = penHandleDone,
+    .removed = penHandleRemoved,
+    .proximity_in = penHandleProximityIn,
+    .proximity_out = penHandleProximityOut,
+    .down = penHandleDown,
+    .up = penHandleUp,
+    .motion = penHandleMotion,
+    .pressure = penHandlePressure,
+    .distance = penHandleDistance,
+    .tilt = penHandleTilt,
+    .rotation = penHandleRotation,
+    .slider = penHandleSlider,
+    .wheel = penHandleWheel,
+    .button = penHandleButton,
+    .frame = penHandleFrame,
+};
+
+static void
+tabletHandleName(void *data UNUSED, struct zwp_tablet_v2 *tablet UNUSED, const char *name UNUSED) {}
+
+static void
+tabletHandleId(void *data UNUSED, struct zwp_tablet_v2 *tablet UNUSED, uint32_t vid UNUSED, uint32_t pid UNUSED) {}
+
+static void
+tabletHandlePath(void *data UNUSED, struct zwp_tablet_v2 *tablet UNUSED, const char *path UNUSED) {}
+
+static void
+tabletHandleDone(void *data UNUSED, struct zwp_tablet_v2 *tablet UNUSED) {}
+
+static void
+tabletHandleRemoved(void *data UNUSED, struct zwp_tablet_v2 *tablet) {
+    for (size_t i = 0; i < _glfw.wl.tablets.count; i++) {
+        if (_glfw.wl.tablets.items[i] != tablet) continue;
+        remove_i_from_array(_glfw.wl.tablets.items, i, _glfw.wl.tablets.count);
+        break;
+    }
+    zwp_tablet_v2_destroy(tablet);
+}
+
+static const struct zwp_tablet_v2_listener tabletListener = {
+    .name = tabletHandleName,
+    .id = tabletHandleId,
+    .path = tabletHandlePath,
+    .done = tabletHandleDone,
+    .removed = tabletHandleRemoved,
+};
+
+static void
+tabletSeatHandleTabletAdded(void *data UNUSED, struct zwp_tablet_seat_v2 *seat UNUSED, struct zwp_tablet_v2 *tablet) {
+    if (_glfw.wl.tablets.count >= arraysz(_glfw.wl.tablets.items)) {
+        zwp_tablet_v2_destroy(tablet);
+        return;
+    }
+    _glfw.wl.tablets.items[_glfw.wl.tablets.count++] = tablet;
+    zwp_tablet_v2_add_listener(tablet, &tabletListener, NULL);
+}
+
+static void
+tabletSeatHandleToolAdded(void *data UNUSED, struct zwp_tablet_seat_v2 *seat UNUSED, struct zwp_tablet_tool_v2 *tool) {
+    _GLFWWaylandPen *pen = pens.count < arraysz(pens.items) ? calloc(1, sizeof(_GLFWWaylandPen)) : NULL;
+    if (!pen) {
+        zwp_tablet_tool_v2_destroy(tool);
+        return;
+    }
+    pen->tool = tool;
+    if (_glfw.wl.wp_cursor_shape_manager_v1)
+        pen->cursor_shape_device = wp_cursor_shape_manager_v1_get_tablet_tool_v2(_glfw.wl.wp_cursor_shape_manager_v1, tool);
+    pens.items[pens.count++] = pen;
+    zwp_tablet_tool_v2_add_listener(tool, &penListener, pen);
+}
+
+static void
+tabletSeatHandlePadAdded(void *data UNUSED, struct zwp_tablet_seat_v2 *seat UNUSED, struct zwp_tablet_pad_v2 *pad) {
+    // The buttons, rings and strips of a tablet are not used
+    zwp_tablet_pad_v2_destroy(pad);
+}
+
+static const struct zwp_tablet_seat_v2_listener tabletSeatListener = {
+    .tablet_added = tabletSeatHandleTabletAdded,
+    .tool_added = tabletSeatHandleToolAdded,
+    .pad_added = tabletSeatHandlePadAdded,
+};
+
+static void
+setup_tablet_seat(void) {
+    if (_glfw.wl.tablet_seat || !_glfw.wl.tablet_manager || !_glfw.wl.seat) return;
+    _glfw.wl.tablet_seat = zwp_tablet_manager_v2_get_tablet_seat(_glfw.wl.tablet_manager, _glfw.wl.seat);
+    zwp_tablet_seat_v2_add_listener(_glfw.wl.tablet_seat, &tabletSeatListener, NULL);
+}
+
+static void
+destroy_tablet_seat(void) {
+    while (pens.count) pen_destroy(pens.items[pens.count - 1]);
+    for (size_t i = 0; i < _glfw.wl.tablets.count; i++) zwp_tablet_v2_destroy(_glfw.wl.tablets.items[i]);
+    _glfw.wl.tablets.count = 0;
+    if (_glfw.wl.tablet_seat) zwp_tablet_seat_v2_destroy(_glfw.wl.tablet_seat);
+    _glfw.wl.tablet_seat = NULL;
+}
+
+#undef pens
+// }}}
+
 static void
 keyboardHandleKeymap(void *data UNUSED, struct wl_keyboard *keyboard UNUSED, uint32_t format, int fd, uint32_t size) {
     char *mapStr;
@@ -900,6 +1321,7 @@ registryHandleGlobal(void *data UNUSED, struct wl_registry *registry, uint32_t n
             wl_seat_add_listener(_glfw.wl.seat, &seatListener, NULL);
         }
         if (_glfw.wl.seat) {
+            setup_tablet_seat();
             if (_glfw.wl.dataDeviceManager && !_glfw.wl.dataDevice) _glfwSetupWaylandDataDevice();
             if (_glfw.wl.primarySelectionDeviceManager && !_glfw.wl.primarySelectionDevice) { _glfwSetupWaylandPrimarySelectionDevice(); }
         }
@@ -930,6 +1352,9 @@ registryHandleGlobal(void *data UNUSED, struct wl_registry *registry, uint32_t n
         _glfw.wl.wp_single_pixel_buffer_manager_v1 = wl_registry_bind(registry, name, &wp_single_pixel_buffer_manager_v1_interface, 1);
     } else if (is(xdg_activation_v1)) {
         _glfw.wl.xdg_activation_v1 = wl_registry_bind(registry, name, &xdg_activation_v1_interface, 1);
+    } else if (is(zwp_tablet_manager_v2)) {
+        _glfw.wl.tablet_manager = wl_registry_bind(registry, name, &zwp_tablet_manager_v2_interface, 1);
+        setup_tablet_seat();
     } else if (is(wp_cursor_shape_manager_v1)) {
         _glfw.wl.wp_cursor_shape_manager_v1 = wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1);
     } else if (is(wp_fractional_scale_manager_v1)) {
@@ -1201,6 +1626,8 @@ _glfwPlatformTerminate(void) {
     if (_glfw.wl.pointer) wl_pointer_destroy(_glfw.wl.pointer);
     if (_glfw.wl.keyboard) wl_keyboard_destroy(_glfw.wl.keyboard);
     if (_glfw.wl.touch) wl_touch_destroy(_glfw.wl.touch);
+    destroy_tablet_seat();
+    if (_glfw.wl.tablet_manager) zwp_tablet_manager_v2_destroy(_glfw.wl.tablet_manager);
     if (_glfw.wl.seat) wl_seat_destroy(_glfw.wl.seat);
     if (_glfw.wl.relativePointerManager) zwp_relative_pointer_manager_v1_destroy(_glfw.wl.relativePointerManager);
     if (_glfw.wl.pointerConstraints) zwp_pointer_constraints_v1_destroy(_glfw.wl.pointerConstraints);

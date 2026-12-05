@@ -2174,6 +2174,7 @@ isPointerLocked(_GLFWwindow *window) {
 
 void
 _glfwPlatformSetCursor(_GLFWwindow *window, _GLFWcursor *cursor) {
+    _glfwWaylandUpdatePenCursors(window);
     if (!_glfw.wl.pointer) return;
 
     window->wl.currentCursor = cursor;
@@ -3310,7 +3311,7 @@ drag_start_confirmation_handle_done(void *data UNUSED, struct wl_callback *callb
     // sends pointer leave, resetting the count to 0) hasn't fired yet, so
     // retry a few times. If the button has already been released (count == 0)
     // there is no active grab and the compositor definitely ignored start_drag.
-    if (_glfw.wl.pointer_button_count > 0 && _glfw.wl.drag.sync_retries < 3) {
+    if ((_glfw.wl.pointer_button_count > 0 || _glfwWaylandPenTipIsDown(NULL)) && _glfw.wl.drag.sync_retries < 3) {
         _glfw.wl.drag.sync_retries++;
         debug_input("Drag session not yet confirmed, button still held; retrying sync (%u/3)\n", _glfw.wl.drag.sync_retries);
         _glfw.wl.drag.start_confirmation = wl_display_sync(_glfw.wl.display);
@@ -3677,7 +3678,9 @@ _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
         return ENOTSUP;
     }
 
-    if (_glfw.wl.pointer_button_count == 0) {
+    // A pen tip that is down is an implicit grab too
+    uint32_t grab_serial = _glfw.wl.pointer_grab_serial;
+    if (_glfw.wl.pointer_button_count == 0 && !_glfwWaylandPenTipIsDown(&grab_serial)) {
         // start_drag requires the serial of an active pointer implicit grab,
         // without one the compositor silently ignores the request and the
         // data source never receives any events, so fail early instead.
@@ -3753,11 +3756,7 @@ _glfwPlatformStartDrag(_GLFWwindow *window, const GLFWimage *thumbnail) {
     // Start the drag operation. For toplevel drags the icon surface is NULL
     // since the xdg_toplevel itself serves as the visible drag representation.
     wl_data_device_start_drag(
-        _glfw.wl.dataDevice,
-        _glfw.wl.drag.source,
-        window->wl.surface,
-        _glfw.wl.drag.toplevel_drag ? NULL : _glfw.wl.drag.drag_icon,
-        _glfw.wl.pointer_grab_serial);
+        _glfw.wl.dataDevice, _glfw.wl.drag.source, window->wl.surface, _glfw.wl.drag.toplevel_drag ? NULL : _glfw.wl.drag.drag_icon, grab_serial);
 
     if (_glfw.wl.drag.toplevel_drag) {
         // Attach the toplevel AFTER start_drag, otherwise doesnt work on mutter
