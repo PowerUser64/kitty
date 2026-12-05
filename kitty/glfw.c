@@ -693,12 +693,11 @@ set_os_window_mouse_position(OSWindow *window, double x, double y) {
 static bool touch_blocks_pointer_events(void);
 static bool touch_filter_pointer_button(int button, int action);
 
+// Reports the mouse entering or leaving the OS window at the given position
 static void
-cursor_enter_callback(GLFWwindow *w, int entered) {
+mouse_entered_os_window(GLFWwindow *w, int entered, double x, double y) {
     if (touch_blocks_pointer_events()) return;
     if (!set_callback_window(w)) return;
-    double x, y;
-    glfwGetCursorPos(w, &x, &y);
     monotonic_t now = monotonic();
     global_state.callback_os_window->last_mouse_activity_at = now;
     const double old_mouse_x = global_state.callback_os_window->mouse_x, old_mouse_y = global_state.callback_os_window->mouse_y;
@@ -719,6 +718,13 @@ cursor_enter_callback(GLFWwindow *w, int entered) {
     }
     request_tick_callback();
     global_state.callback_os_window = NULL;
+}
+
+static void
+cursor_enter_callback(GLFWwindow *w, int entered) {
+    double x, y;
+    glfwGetCursorPos(w, &x, &y);
+    mouse_entered_os_window(w, entered, x, y);
 }
 
 static bool
@@ -1095,6 +1101,78 @@ touch_callback(GLFWwindow *w, const GLFWTouchEvent *ev) {
     if (ev->type == GLFW_TOUCH_END) touch_gesture_reset();
     request_tick_callback();
     global_state.callback_os_window = NULL;
+}
+// }}}
+
+// Pens {{{
+// A pen, such as the stylus of a graphics tablet, is used as a mouse. Its tip is
+// the left button and the buttons on its barrel are the middle and right
+// buttons, as in GTK and X11.
+
+static const char *
+pen_event_type_name(GLFWPenEventType t) {
+    switch (t) {
+        case GLFW_PEN_ENTER: return "enter";
+        case GLFW_PEN_MOTION: return "motion";
+        case GLFW_PEN_PRESS: return "press";
+        case GLFW_PEN_RELEASE: return "release";
+        case GLFW_PEN_LEAVE: return "leave";
+    }
+    return "unknown";
+}
+
+static int
+mouse_button_for_pen_button(GLFWPenButton b) {
+    switch (b) {
+        case GLFW_PEN_BUTTON_TIP: return GLFW_MOUSE_BUTTON_LEFT;
+        case GLFW_PEN_BUTTON_BARREL_1: return GLFW_MOUSE_BUTTON_MIDDLE;
+        case GLFW_PEN_BUTTON_BARREL_2: return GLFW_MOUSE_BUTTON_RIGHT;
+        case GLFW_PEN_BUTTON_BARREL_3: break;
+    }
+    return -1;
+}
+
+static bool
+pointer_is_over_an_os_window(void) {
+    for (size_t i = 0; i < global_state.num_os_windows; i++) {
+        GLFWwindow *h = global_state.os_windows[i].handle;
+        if (h && glfwGetWindowAttrib(h, GLFW_HOVERED)) return true;
+    }
+    return false;
+}
+
+static void
+pen_callback(GLFWwindow *w, const GLFWPenEvent *ev) {
+    if (OPT(debug_keyboard)) {
+        timed_debug_print(
+            "\x1b[33mPen\x1b[m %s button: %d at: %.1f,%.1f tool: %d buttons held: 0x%x pressure: %.2f modifiers: %s\n",
+            pen_event_type_name(ev->type),
+            ev->button,
+            ev->x,
+            ev->y,
+            ev->tool,
+            ev->buttons,
+            ev->pressure,
+            format_mods(ev->keyboard_modifiers));
+    }
+    switch (ev->type) {
+        case GLFW_PEN_ENTER:
+            mouse_entered_os_window(w, true, ev->x, ev->y);
+            cursor_pos_callback(w, ev->x, ev->y, ev->timestamp);
+            break;
+        case GLFW_PEN_MOTION: cursor_pos_callback(w, ev->x, ev->y, ev->timestamp); break;
+        case GLFW_PEN_PRESS:
+        case GLFW_PEN_RELEASE: {
+            const int button = mouse_button_for_pen_button(ev->button);
+            if (button > -1) mouse_button_callback(w, button, ev->type == GLFW_PEN_PRESS ? GLFW_PRESS : GLFW_RELEASE, ev->keyboard_modifiers, ev->timestamp);
+        } break;
+        // glfw reports anything still held as released before the pen leaves
+        // When the pointer follows the pen, as on Hyprland, it is over a kitty
+        // OS window and its own enter and leave events are what count
+        case GLFW_PEN_LEAVE:
+            if (!pointer_is_over_an_os_window()) mouse_entered_os_window(w, false, ev->x, ev->y);
+            break;
+    }
 }
 // }}}
 
@@ -2882,6 +2960,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     glfwSetCursorEnterCallback(glfw_window, cursor_enter_callback);
     glfwSetScrollCallback(glfw_window, scroll_callback);
     glfwSetTouchCallback(glfw_window, touch_callback);
+    glfwSetPenCallback(glfw_window, pen_callback);
     glfwSetKeyboardCallback(glfw_window, key_callback);
 
     glfwSetDragSourceCallback(glfw_window, drag_source_callback);

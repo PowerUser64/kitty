@@ -412,6 +412,10 @@ Detailed list of changes
 - Wayland: Fix a mouse and a touchscreen used at the same time interfering with
   each other
 
+- Wayland: Support pens, such as the stylus of a graphics tablet or pen
+  display. The tip acts as the left mouse button and the barrel buttons as the
+  middle and right buttons (:iss:`8470`)
+
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
